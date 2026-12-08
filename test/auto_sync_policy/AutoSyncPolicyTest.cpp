@@ -28,3 +28,24 @@ TEST(AutoSyncPolicy, PushesOnlyWhenLocalAhead) {
   EXPECT_FALSE(koautosync::shouldPush(true, ProgressComparison::Synchronized));
   EXPECT_FALSE(koautosync::shouldPush(true, ProgressComparison::Unknown));
 }
+
+TEST(AutoSyncPolicy, EarlyJoinFailureRetriesUntilTimeout) {
+  using koautosync::JoinFailure;
+  // The M4 log: "Saved network failed" 2.5 s into a 15 s join.
+  EXPECT_EQ(koautosync::onJoinFailureStatus(2500, 2500, 15000, 2000), JoinFailure::Retry);
+  EXPECT_EQ(koautosync::onJoinFailureStatus(3000, 500, 15000, 2000), JoinFailure::Wait);
+  EXPECT_EQ(koautosync::onJoinFailureStatus(14999, 2000, 15000, 2000), JoinFailure::Retry);
+}
+
+TEST(AutoSyncPolicy, JoinFailureGivesUpAtTimeout) {
+  using koautosync::JoinFailure;
+  EXPECT_EQ(koautosync::onJoinFailureStatus(15000, 0, 15000, 2000), JoinFailure::GiveUp);
+  EXPECT_EQ(koautosync::onJoinFailureStatus(20000, 5000, 15000, 2000), JoinFailure::GiveUp);
+}
+
+TEST(AutoSyncPolicy, OnlyAPullThatMovedRestarts) {
+  EXPECT_TRUE(koautosync::restartAfterSync(false, false));  // manual sync: unchanged
+  EXPECT_TRUE(koautosync::restartAfterSync(false, true));
+  EXPECT_TRUE(koautosync::restartAfterSync(true, true));
+  EXPECT_FALSE(koautosync::restartAfterSync(true, false));  // failed or no-op auto pull
+}

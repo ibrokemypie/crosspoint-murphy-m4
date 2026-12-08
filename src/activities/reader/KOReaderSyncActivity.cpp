@@ -99,6 +99,7 @@ void KOReaderSyncActivity::saveProgressAndReturn(int spineIndex, int page) {
     requestUpdate(true);
     return;
   }
+  positionApplied = true;
   returnToReader();
 }
 
@@ -500,11 +501,17 @@ void KOReaderSyncActivity::onEnter() {
 void KOReaderSyncActivity::onExit() {
   Activity::onExit();
 
-  if (wifiActivated) {
+  if (!wifiActivated) return;
+  if (koautosync::restartAfterSync(mode == Mode::AutoPull, positionApplied)) {
     WiFi.disconnect(false);
     delay(30);
     silentRestartToReader();
+    return;
   }
+  // An auto pull that changed nothing returns straight to the book: radio off, no reboot.
+  LOG_DBG("KOSync", "Auto pull left the position; returning without restart");
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
 }
 
 void KOReaderSyncActivity::chooseResultOption() {

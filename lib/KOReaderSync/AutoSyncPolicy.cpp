@@ -12,3 +12,20 @@ bool shouldPush(const bool remoteFound, const ProgressComparison comparison) {
 }
 
 }  // namespace koautosync
+
+namespace koautosync {
+
+JoinFailure onJoinFailureStatus(const unsigned long elapsedMs, const unsigned long sinceLastBeginMs,
+                                const unsigned long timeoutMs, const unsigned long retryGapMs) {
+  if (elapsedMs >= timeoutMs) return JoinFailure::GiveUp;
+  if (sinceLastBeginMs >= retryGapMs) return JoinFailure::Retry;
+  return JoinFailure::Wait;
+}
+
+}  // namespace koautosync
+
+namespace koautosync {
+
+bool restartAfterSync(const bool autoPull, const bool positionApplied) { return !autoPull || positionApplied; }
+
+}  // namespace koautosync

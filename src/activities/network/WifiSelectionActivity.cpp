@@ -12,6 +12,7 @@
 
 #include "CrossPointSettings.h"
 #include "MappedInputManager.h"
+#include "AutoSyncPolicy.h"
 #include "WifiCredentialStore.h"
 #include "activities/util/KeyboardEntryActivity.h"
 #include "components/UITheme.h"
@@ -502,6 +503,11 @@ void WifiSelectionActivity::attemptConnection() {
     LOG_ERR("WIFI", "Failed to read station MAC for hostname (err=%d)", static_cast<int>(macResult));
   }
 
+  beginJoin();
+}
+
+void WifiSelectionActivity::beginJoin() {
+  lastBeginTime = millis();
   if (selectedRequiresPassword && !enteredPassword.empty()) {
     WiFi.begin(selectedSSID.c_str(), enteredPassword.c_str());
   } else {
@@ -577,6 +583,25 @@ void WifiSelectionActivity::checkConnectionStatus() {
   }
 
   if (status == WL_CONNECT_FAILED || status == WL_NO_SSID_AVAIL) {
+    // Unattended joins start the radio cold (no scan first, unlike the network
+    // list), and the station can report failure ~2.5 s in although the network
+    // is there: retry until the timeout instead of giving up on that status.
+    if (autoConnecting && connectMode == ConnectMode::SavedOnly) {
+      const unsigned long now = millis();
+      switch (koautosync::onJoinFailureStatus(now - connectionStartTime, now - lastBeginTime,
+                                              AUTO_CONNECTION_TIMEOUT_MS, AUTO_JOIN_RETRY_GAP_MS)) {
+        case koautosync::JoinFailure::Wait:
+          return;
+        case koautosync::JoinFailure::Retry:
+          LOG_DBG("WIFI", "Join status %d after %lu ms; retrying %s", static_cast<int>(status),
+                  now - connectionStartTime, selectedSSID.c_str());
+          WiFi.disconnect();
+          beginJoin();
+          return;
+        case koautosync::JoinFailure::GiveUp:
+          break;
+      }
+    }
     connectionError = tr(STR_ERROR_GENERAL_FAILURE);
     if (status == WL_NO_SSID_AVAIL) {
       connectionError = tr(STR_ERROR_NETWORK_NOT_FOUND);

@@ -109,7 +109,10 @@ class WifiSelectionActivity final : public Activity, private UiAppHost {
   // Connection timeout
   static constexpr unsigned long CONNECTION_TIMEOUT_MS = 15000;
   static constexpr unsigned long AUTO_CONNECTION_TIMEOUT_MS = 15000;
+  // SavedOnly: gap between WiFi.begin retries while a join reports failure early.
+  static constexpr unsigned long AUTO_JOIN_RETRY_GAP_MS = 2000;
   unsigned long connectionStartTime = 0;
+  unsigned long lastBeginTime = 0;
 
   // The UiAppHost app hosts the network list and the save/forget prompts
   // (themed rows and dialogs, touch routing); every other state keeps its
@@ -144,6 +147,7 @@ class WifiSelectionActivity final : public Activity, private UiAppHost {
   void handleAutoConnectFailure();
   void showNetworkListFromAutoConnect();
   void endAutoConnect();
+  void beginJoin();
   bool canShowNetworkList() const { return connectMode != ConnectMode::SavedOnly; }
   bool hasAttemptedAutoSsid(const std::string& ssid) const;
   static std::string getSignalStrengthIndicator(int32_t rssi);

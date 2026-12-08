@@ -221,7 +221,7 @@ class EpubReaderActivity final : public ReaderActivity {
   bool autoSyncAllowed(bool renderLockHeld = false);
   // Pushes the current position without UI, if the server is not ahead. Bounded: one
   // saved-network join (AUTO_PUSH_JOIN_MS) plus the HTTP timeouts. Logs and returns on any failure.
-  void autoPushProgress(const char* reason, bool renderLockHeld);
+  void autoPushProgress(const char* reason, bool showPopup);
   void prepareForSleep() override;
   void onExit() override;
   bool launchKOReaderSync(bool checkOnOpen = false);
