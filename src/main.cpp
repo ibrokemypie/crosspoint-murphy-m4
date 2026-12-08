@@ -830,7 +830,8 @@ void setup() {
     APP_STATE.openEpubPath = "";
     APP_STATE.readerActivityLoadCount++;
     APP_STATE.saveToFile();
-    activityManager.goToReader(path, allowFastInitialReaderRefresh);
+    // Waking into a book counts as opening it: auto sync may pull (the silent reboot above does not).
+    activityManager.goToReader(path, allowFastInitialReaderRefresh, /*checkSyncOnOpen=*/true);
   }
 
   if (resume == BootResume::Silent) {

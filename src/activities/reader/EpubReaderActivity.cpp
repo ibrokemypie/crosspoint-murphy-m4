@@ -16,13 +16,16 @@
 #include <Memory.h>
 #include <TrustedTime.h>
 #include <WiFi.h>
+#include <esp_heap_caps.h>
 #include <esp_system.h>
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <functional>
 #include <iterator>
 #include <limits>
+#include <optional>
 
 #include "../../util/BookmarkFile.h"
 #include "BookmarkEntry.h"
@@ -38,9 +41,13 @@
 #include "EpubReaderFootnoteSelectActivity.h"
 #include "EpubReaderPercentSelectionActivity.h"
 #include "EpubReaderUtils.h"
+#include "AutoSyncPolicy.h"
 #include "KOReaderCredentialStore.h"
+#include "KOReaderDocumentId.h"
+#include "KOReaderSyncClient.h"
 #include "KOReaderSyncActivity.h"
 #include "MappedInputManager.h"
+#include "ProgressComparison.h"
 #include "ProgressMapper.h"
 #include "QrDisplayActivity.h"
 #include "ReaderActivity.h"
@@ -52,11 +59,13 @@
 #include "SdCardFont.h"
 #include "SdCardFontSystem.h"
 #include "SilentRestart.h"
+#include "WifiCredentialStore.h"
 #include "activities/network/WifiSelectionActivity.h"
 #include "activities/settings/TextSettingsActivity.h"
 #include "clippings/ClippingText.h"
 #include "clippings/ClippingsManager.h"
 #include "components/UITheme.h"
+#include "network/WifiPowerSaveGuard.h"
 #include "fontIds.h"
 #include "util/BookmarkUtil.h"
 #include "util/ButtonNavigator.h"
@@ -755,6 +764,15 @@ void EpubReaderActivity::loop() {
 
   rememberBookOnceRendered();
 
+  // After the first paint, so the book is recorded for the post-sync reboot and
+  // the local position comes from a laid-out page.
+  if (syncCheckPending && bookRemembered) {
+    syncCheckPending = false;
+    if (autoSyncAllowed() && launchKOReaderSync(true)) {
+      return;
+    }
+  }
+
   // The radio stopped for a chapter build: once the render task has let go of the lock, that page
   // is on screen; once the build tick below has finished the chapter, no parser is left alive and
   // the radio may start again.
@@ -1399,16 +1417,152 @@ unsigned long EpubReaderActivity::confirmLongPressThreshold() const {
   }
 }
 
-bool EpubReaderActivity::launchKOReaderSync() {
+bool EpubReaderActivity::autoSyncAllowed(const bool renderLockHeld) {
+  if (!koautosync::enabled(KOREADER_STORE.getAutoSync(), KOREADER_STORE.hasCredentials())) return false;
+  // Same floor as the sleep-time network join in main.cpp.
+  constexpr uint16_t MIN_BATTERY_PERCENT = 20;
+  if (powerManager.getBatteryPercentage() < MIN_BATTERY_PERCENT) {
+    LOG_INF("KOSync", "Auto sync skipped: battery low");
+    return false;
+  }
+  // Without a saved network the check can only end in a pointless reboot.
+  if (renderLockHeld) {
+    WIFI_STORE.loadFromFile();
+  } else {
+    RenderLock lock(*this);
+    WIFI_STORE.loadFromFile();
+  }
+  if (WIFI_STORE.getCredentialCount() == 0) {
+    LOG_INF("KOSync", "Auto sync skipped: no saved WiFi network");
+    return false;
+  }
+  return true;
+}
+
+void EpubReaderActivity::autoPushProgress(const char* reason, const bool renderLockHeld) {
+  if (!epub || !autoSyncAllowed(renderLockHeld)) return;
+  // A book that never laid out a page has no position worth sending.
+  if (!bookRemembered) return;
+
+  // Join only the last network that worked, with the same bound as the
+  // reader's auto-join; a miss skips the push rather than asking.
+  constexpr unsigned long AUTO_PUSH_JOIN_MS = 15000;
+  const bool wasConnected = WiFi.status() == WL_CONNECTED;
+  std::optional<RenderLock> lock;
+  if (!renderLockHeld) lock.emplace(*this);
+
+  // The mapper borrows the framebuffer; keep the page (and a Quick Resume sleep
+  // frame) intact by copying it out and back.
+  const size_t frameSize = renderer.getBufferSize();
+  auto* const frameCopy = static_cast<uint8_t*>(heap_caps_malloc(frameSize, MALLOC_CAP_SPIRAM));
+  if (frameCopy) memcpy(frameCopy, renderer.getFrameBuffer(), frameSize);
+  GUI.drawPopup(renderer, tr(STR_SYNC_PROGRESS));
+
+  const CrossPointPosition localPos = getCurrentPosition();
+  SavedProgressPosition localKoPos;
+  {
+    GfxRenderer::FrameBufferLoan loan(renderer);
+    localKoPos = ProgressMapper::toSavedProgress(epub, localPos);
+  }
+
+  bool connected = wasConnected;
+  if (!connected) {
+    const auto cred = WIFI_STORE.findCredential(WIFI_STORE.getLastConnectedSsid());
+    if (cred) {
+      WiFi.mode(WIFI_STA);
+      WiFi.begin(cred->ssid.c_str(), cred->password.c_str());
+      const unsigned long deadline = millis() + AUTO_PUSH_JOIN_MS;
+      while (WiFi.status() != WL_CONNECTED && millis() < deadline) delay(100);
+      connected = WiFi.status() == WL_CONNECTED;
+    }
+  }
+
+  if (!connected) {
+    LOG_INF("KOSync", "Auto push (%s) skipped: saved network did not connect", reason);
+  } else {
+    WiFi.setSleep(false);
+    const std::string& path = epub->getPath();
+    const std::string documentHash = KOREADER_STORE.getMatchMethod() == DocumentMatchMethod::FILENAME
+                                         ? KOReaderDocumentId::calculateFromFilename(path)
+                                         : KOReaderDocumentId::calculate(path);
+    KOReaderProgress remote{};
+    const auto getResult =
+        documentHash.empty() ? KOReaderSyncClient::NETWORK_ERROR : KOReaderSyncClient::getProgress(documentHash, remote);
+    if (documentHash.empty()) {
+      LOG_ERR("KOSync", "Auto push (%s) skipped: document hash failed", reason);
+    } else if (getResult != KOReaderSyncClient::OK && getResult != KOReaderSyncClient::NOT_FOUND) {
+      LOG_ERR("KOSync", "Auto push (%s) skipped: fetch failed: %s (http=%d)", reason,
+              KOReaderSyncClient::errorString(getResult), KOReaderSyncClient::lastHttpCode);
+    } else {
+      const bool remoteFound = getResult == KOReaderSyncClient::OK;
+      ProgressComparison comparison = ProgressComparison::Unknown;
+      if (remoteFound) {
+        GfxRenderer::FrameBufferLoan loan(renderer);
+        const SavedProgressPosition remoteKoPos = {remote.progress, remote.percentage};
+        const CrossPointPosition remotePos =
+            ProgressMapper::toCrossPoint(epub, remoteKoPos, renderer, localPos.spineIndex, localPos.totalPages);
+        comparison = compareProgress(localPos, localKoPos.percentage, remotePos, remote.percentage);
+      }
+      if (!koautosync::shouldPush(remoteFound, comparison)) {
+        LOG_INF("KOSync", "Auto push (%s) skipped: result=%d local=%.6f remote=%.6f", reason,
+                static_cast<int>(comparison), localKoPos.percentage, remote.percentage);
+      } else {
+        const KOReaderProgress progress =
+            KOReaderSyncActivity::buildUploadProgress(documentHash, localKoPos, localPos, path, epub.get());
+        KOReaderSyncClient::Error putResult;
+        {
+          WifiPowerSaveGuard psGuard;
+          putResult = KOReaderSyncClient::updateProgress(progress);
+        }
+        if (putResult == KOReaderSyncClient::OK) {
+          LOG_INF("KOSync", "Auto push (%s): uploaded %.6f %s", reason, localKoPos.percentage, localKoPos.xpath.c_str());
+        } else {
+          LOG_ERR("KOSync", "Auto push (%s) failed: %s (http=%d)", reason, KOReaderSyncClient::errorString(putResult),
+                  KOReaderSyncClient::lastHttpCode);
+        }
+      }
+    }
+  }
+
+  // Leave the radio as it was found; sleep tears it down again anyway.
+  if (!wasConnected && WiFi.getMode() != WIFI_MODE_NULL) {
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
+  }
+  if (frameCopy) {
+    memcpy(renderer.getFrameBuffer(), frameCopy, frameSize);
+    heap_caps_free(frameCopy);
+  }
+}
+
+void EpubReaderActivity::prepareForSleep() {
+  if (!autoPushHandled) {
+    autoPushHandled = true;
+    autoPushProgress("sleep", /*renderLockHeld=*/false);
+  }
+  ReaderActivity::prepareForSleep();
+}
+
+void EpubReaderActivity::onExit() {
+  // ActivityManager calls onExit with its RenderLock held.
+  if (!autoPushHandled) {
+    autoPushHandled = true;
+    autoPushProgress("close", /*renderLockHeld=*/true);
+  }
+  ReaderActivity::onExit();
+}
+
+bool EpubReaderActivity::launchKOReaderSync(const bool checkOnOpen) {
   flushReaderSession();
 
   // Without a KOReader server the sync activity only brings the device online
   // and drains that outbox; a failed join exits back to the reader with the
   // events still queued.
   if (!KOREADER_STORE.hasCredentials()) {
+    autoPushHandled = true;  // the sync activity owns this exit
     activityManager.replaceActivity(std::make_unique<KOReaderSyncActivity>(
         renderer, mappedInput, epub->getPath(), getCurrentPosition(), SavedProgressPosition{}, "",
-        /*pluginEventsOnly=*/true));
+        KOReaderSyncActivity::Mode::PluginEventsOnly));
     return true;
   }
 
@@ -1425,6 +1579,7 @@ bool EpubReaderActivity::launchKOReaderSync() {
 
   if (!saveProgress(currentSpineIndex, currentPage, totalPages)) {
     LOG_ERR("KOSync", "Aborting sync because current progress could not be saved");
+    if (checkOnOpen) return false;  // the user did not ask for this sync
     pendingSyncSaveError = true;
     requestUpdate();
     return true;
@@ -1453,8 +1608,10 @@ bool EpubReaderActivity::launchKOReaderSync() {
   }
   LOG_DBG("KOSync", "Epub released (heap after: %u)", (unsigned)ESP.getFreeHeap());
 
+  autoPushHandled = true;  // the sync activity owns this exit
   activityManager.replaceActivity(std::make_unique<KOReaderSyncActivity>(
-      renderer, mappedInput, savedEpubPath, localPos, std::move(localKoPos), std::move(localChapterName)));
+      renderer, mappedInput, savedEpubPath, localPos, std::move(localKoPos), std::move(localChapterName),
+      checkOnOpen ? KOReaderSyncActivity::Mode::AutoPull : KOReaderSyncActivity::Mode::Manual));
   return true;
 }
 

@@ -1,6 +1,7 @@
 #pragma once
 #include <Epub.h>
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -19,12 +20,31 @@
  * 3. Fetch remote progress
  * 4. Show comparison and options (Apply/Upload)
  * 5. Apply or upload progress
+ *
+ * Mode::AutoPull follows the same flow without the picker or any prompt (see Mode).
  */
 class KOReaderSyncActivity final : public Activity, private UiAppHost {
  public:
+  enum class Mode : uint8_t {
+    Manual,
+    // Joins WiFi only to flush plugged-outbox events; needs no sync server.
+    PluginEventsOnly,
+    // Auto sync on book open: saved networks only, never uploads, jumps to a
+    // remote position ahead of local without asking, and returns to the reader
+    // silently on every other outcome.
+    AutoPull,
+  };
+
   explicit KOReaderSyncActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, const std::string& epubPath,
                                 CrossPointPosition localPosition, SavedProgressPosition localKoPos,
-                                std::string localChapterName, const bool pluginEventsOnly = false);
+                                std::string localChapterName, Mode mode = Mode::Manual);
+
+  // The body of a progress upload: percentage, KOReader XPath, the rich position
+  // where the server supports it, and metadata when enabled. Manual upload and
+  // the auto push both send this. epub may be null (metadata then has the filename only).
+  static KOReaderProgress buildUploadProgress(const std::string& documentHash, const SavedProgressPosition& koPos,
+                                              const CrossPointPosition& position, const std::string& epubPath,
+                                              Epub* epub);
 
   void onEnter() override;
   void onExit() override;
@@ -76,13 +96,12 @@ class KOReaderSyncActivity final : public Activity, private UiAppHost {
   // which makes WiFi.getMode() return WIFI_MODE_NULL.
   bool wifiActivated = false;
 
-  // Reuses the KOReader WiFi connect/drain/return flow without a server: flush
-  // plugged-outbox events instead of syncing progress.
-  bool pluginEventsOnly = false;
+  const Mode mode;
 
   void onWifiSelectionComplete(bool success);
   void performSync();
   void performUpload();
+  void failSync(const char* message);
   bool smartSyncEnabled() const;
   void markAutoReturn();
   void completeAlreadySynced();

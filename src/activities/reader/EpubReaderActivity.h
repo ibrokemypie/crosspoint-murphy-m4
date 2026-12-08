@@ -41,6 +41,11 @@ class EpubReaderActivity final : public ReaderActivity {
   float pendingSpineProgress = 0.0f;
   bool pendingScreenshot = false;
   bool pendingSyncSaveError = false;
+  // Set when the user opened this book; cleared once the open check has run.
+  bool syncCheckPending = false;
+  // Set once this book was pushed (before sleep), or when the reader hands over to
+  // KOReaderSyncActivity, so onExit does not push again.
+  bool autoPushHandled = false;
   uint8_t pageLoadRetryCount = 0;
   static constexpr uint8_t MAX_PAGE_LOAD_RETRIES = 3;
   bool automaticPageTurnActive = false;
@@ -212,7 +217,14 @@ class EpubReaderActivity final : public ReaderActivity {
   int clippingAtPoint(const Page& page, int x, int y) const;
   void openClippings();
   void applyProgressChange(const ProgressChangeResult& progress);
-  bool launchKOReaderSync();
+  // Auto sync (pull on open, push on close and sleep) is on, has credentials, a saved network and battery.
+  bool autoSyncAllowed(bool renderLockHeld = false);
+  // Pushes the current position without UI, if the server is not ahead. Bounded: one
+  // saved-network join (AUTO_PUSH_JOIN_MS) plus the HTTP timeouts. Logs and returns on any failure.
+  void autoPushProgress(const char* reason, bool renderLockHeld);
+  void prepareForSleep() override;
+  void onExit() override;
+  bool launchKOReaderSync(bool checkOnOpen = false);
   unsigned long confirmLongPressThreshold() const;
   void toggleAutoPageTurn(uint8_t selectedPageTurnOption);
   void loadCachedBookmarks();
@@ -256,8 +268,9 @@ class EpubReaderActivity final : public ReaderActivity {
 
  public:
   explicit EpubReaderActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, std::string bookPath,
-                              bool allowFastInitialRefresh)
-      : ReaderActivity("EpubReader", renderer, mappedInput, std::move(bookPath), allowFastInitialRefresh) {}
+                              bool allowFastInitialRefresh, bool checkSyncOnOpen)
+      : ReaderActivity("EpubReader", renderer, mappedInput, std::move(bookPath), allowFastInitialRefresh),
+        syncCheckPending(checkSyncOnOpen) {}
   ~EpubReaderActivity() override;
 
   void loop() override;

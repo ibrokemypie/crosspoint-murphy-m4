@@ -16,6 +16,7 @@
 #include "KOReaderCredentialStore.h"
 #include "KOReaderDocumentId.h"
 #include "MappedInputManager.h"
+#include "AutoSyncPolicy.h"
 #include "ProgressComparison.h"
 #include "ReaderUtils.h"
 #include "SilentRestart.h"
@@ -55,7 +56,7 @@ const char* matchMethodName(const DocumentMatchMethod method) {
 KOReaderSyncActivity::KOReaderSyncActivity(GfxRenderer& renderer, MappedInputManager& mappedInput,
                                            const std::string& epubPath, CrossPointPosition localPosition,
                                            SavedProgressPosition localKoPos, std::string localChapterName,
-                                           const bool pluginEventsOnly)
+                                           const Mode mode)
     : Activity("KOReaderSync", renderer, mappedInput),
       UiAppHost(renderer),
       epubPath(epubPath),
@@ -64,7 +65,7 @@ KOReaderSyncActivity::KOReaderSyncActivity(GfxRenderer& renderer, MappedInputMan
       remoteProgress{},
       remotePosition{},
       localProgress(std::move(localKoPos)),
-      pluginEventsOnly(pluginEventsOnly) {}
+      mode(mode) {}
 
 void KOReaderSyncActivity::ensureEpubLoaded() {
   if (!epub) {
@@ -133,7 +134,7 @@ void KOReaderSyncActivity::onWifiSelectionComplete(const bool success) {
   WiFi.setSleep(false);
   LOG_DBG("KOSync", "WiFi sleep disabled for sync");
 
-  if (pluginEventsOnly) {
+  if (mode == Mode::PluginEventsOnly) {
     {
       RenderLock lock(*this);
       state = SYNCING;
@@ -155,6 +156,7 @@ void KOReaderSyncActivity::onWifiSelectionComplete(const bool success) {
 
   // KOSync requests from CrossPoint do not include a client timestamp.
   performSync();
+
 }
 
 void KOReaderSyncActivity::performSync() {
@@ -162,19 +164,14 @@ void KOReaderSyncActivity::performSync() {
   const DocumentMatchMethod primaryMethod = KOREADER_STORE.getMatchMethod();
   documentHash = calculateDocumentHashForMethod(epubPath, primaryMethod);
   if (documentHash.empty()) {
-    {
-      RenderLock lock(*this);
-      state = SYNC_FAILED;
-      statusMessage = tr(STR_HASH_FAILED);
-    }
-    requestUpdate(true);
+    failSync(tr(STR_HASH_FAILED));
     return;
   }
   const std::string primaryHash = documentHash;
 
   LOG_DBG("KOSync", "Document hash (%s): %s", matchMethodName(primaryMethod), documentHash.c_str());
 
-  if (KOREADER_STORE.getSyncClippings()) {
+  if (mode != Mode::AutoPull && KOREADER_STORE.getSyncClippings()) {
     {
       RenderLock lock(*this);
       statusMessage = tr(STR_SYNCING_CLIPPINGS);
@@ -189,12 +186,7 @@ void KOReaderSyncActivity::performSync() {
       clippingsSynced = clippingSync::run(epubPath, documentHash);
     }
     if (!clippingsSynced) {
-      {
-        RenderLock lock(*this);
-        state = SYNC_FAILED;
-        statusMessage = tr(STR_CLIPPING_SYNC_FAILED);
-      }
-      requestUpdate(true);
+      failSync(tr(STR_CLIPPING_SYNC_FAILED));
       return;
     }
   }
@@ -238,6 +230,12 @@ void KOReaderSyncActivity::performSync() {
   }
 
   if (result == KOReaderSyncClient::NOT_FOUND) {
+    if (mode == Mode::AutoPull) {
+      LOG_DBG("KOSync", "Open check: no remote progress");
+      returnToReader();
+      return;
+    }
+
     if (smartSyncEnabled()) {
       LOG_DBG("KOSync", "Smart sync: no remote progress found for known document hashes; uploading local %.6f",
               localProgress.percentage);
@@ -256,12 +254,7 @@ void KOReaderSyncActivity::performSync() {
   }
 
   if (result != KOReaderSyncClient::OK) {
-    {
-      RenderLock lock(*this);
-      state = SYNC_FAILED;
-      statusMessage = KOReaderSyncClient::errorString(result);
-    }
-    requestUpdate(true);
+    failSync(KOReaderSyncClient::errorString(result));
     return;
   }
 
@@ -269,12 +262,7 @@ void KOReaderSyncActivity::performSync() {
   hasRemoteProgress = true;
   ensureEpubLoaded();
   if (!epub) {
-    {
-      RenderLock lock(*this);
-      state = SYNC_FAILED;
-      statusMessage = "";
-    }
-    requestUpdate(true);
+    failSync("");
     return;
   }
 
@@ -315,6 +303,18 @@ void KOReaderSyncActivity::performSync() {
 
   const ProgressComparison comparison =
       compareProgress(localPosition, localProgress.percentage, remotePosition, remoteProgress.percentage);
+  if (mode == Mode::AutoPull) {
+    // Auto sync jumps without asking, whatever Sync Behavior says: the owner turned it on to skip the prompt.
+    const bool pull = koautosync::shouldPull(comparison);
+    LOG_INF("KOSync", "Auto pull: result=%d local=%.6f remote=%.6f -> %s", static_cast<int>(comparison),
+            localProgress.percentage, remoteProgress.percentage, pull ? "jump to remote" : "stay");
+    if (pull) {
+      saveProgressAndReturn(remotePosition.spineIndex, remotePosition.pageNumber);
+    } else {
+      returnToReader();
+    }
+    return;
+  }
   if (smartSyncEnabled()) {
     LOG_DBG("KOSync", "Smart decision: doc=%s result=%d local=%.6f remote=%.6f remoteXpath=%s mapped=%d/%d",
             primaryHash.c_str(), static_cast<int>(comparison), localProgress.percentage, remoteProgress.percentage,
@@ -345,45 +345,47 @@ void KOReaderSyncActivity::performSync() {
   requestUpdate(true);
 }
 
-void KOReaderSyncActivity::performUpload() {
+void KOReaderSyncActivity::failSync(const char* message) {
+  if (mode == Mode::AutoPull) {
+    LOG_ERR("KOSync", "Open check failed: %s", message);
+    returnToReader();
+    return;
+  }
   {
     RenderLock lock(*this);
-    state = UPLOADING;
-    statusMessage = tr(STR_UPLOAD_PROGRESS);
+    state = SYNC_FAILED;
+    statusMessage = message;
   }
-  requestUpdateAndWait();
+  requestUpdate(true);
+}
 
-  // localProgress was pre-computed in EpubReaderActivity before the Epub was released.
+KOReaderProgress KOReaderSyncActivity::buildUploadProgress(const std::string& documentHash,
+                                                           const SavedProgressPosition& koPos,
+                                                           const CrossPointPosition& position,
+                                                           const std::string& epubPath, Epub* epub) {
   KOReaderProgress progress;
   progress.document = documentHash;
-  progress.progress = localProgress.xpath;
-  progress.percentage = localProgress.percentage;
+  progress.progress = koPos.xpath;
+  progress.percentage = koPos.percentage;
 
   // Rich position for server profiles that explicitly support the CrossPoint extension.
   // The HTTP client enforces the same boundary before serializing the extension.
   if (KOREADER_STORE.supportsRichProgress()) {
     KOReaderRichPosition pos;
-    const float pct = localProgress.percentage < 0.0f   ? 0.0f
-                      : localProgress.percentage > 1.0f ? 1.0f
-                                                        : localProgress.percentage;
+    const float pct = koPos.percentage < 0.0f ? 0.0f : koPos.percentage > 1.0f ? 1.0f : koPos.percentage;
     pos.pctQ = static_cast<uint32_t>(pct * 1000000.0f + 0.5f);
-    pos.spineIndex = static_cast<uint16_t>(localPosition.spineIndex);
-    pos.pageNumber = static_cast<uint16_t>(localPosition.pageNumber);
-    pos.totalPages = static_cast<uint16_t>(localPosition.totalPages > 0 ? localPosition.totalPages : 1);
-    if (localPosition.hasParagraphIndex) {
-      pos.paragraphIndex = localPosition.paragraphIndex;
+    pos.spineIndex = static_cast<uint16_t>(position.spineIndex);
+    pos.pageNumber = static_cast<uint16_t>(position.pageNumber);
+    pos.totalPages = static_cast<uint16_t>(position.totalPages > 0 ? position.totalPages : 1);
+    if (position.hasParagraphIndex) {
+      pos.paragraphIndex = position.paragraphIndex;
     }
-    pos.xpath = localProgress.xpath;
+    pos.xpath = koPos.xpath;
     progress.position = std::move(pos);
   }
 
   // Optionally include document metadata (KOReader PR #15306)
   if (KOREADER_STORE.getSendMetadata()) {
-    // The Epub is released before the sync network calls and is only reloaded on the
-    // remote-progress path (performSync). When uploading from NO_REMOTE_PROGRESS the
-    // Epub is still null, so reload it here and guard the title/author reads to avoid
-    // dereferencing a null Epub. Filename is derived from the path and is always safe.
-    ensureEpubLoaded();
     KOReaderMetadata meta;
     const auto lastSlash = epubPath.rfind('/');
     meta.filename = (lastSlash != std::string::npos) ? epubPath.substr(lastSlash + 1) : epubPath;
@@ -411,6 +413,23 @@ void KOReaderSyncActivity::performUpload() {
     Storage.readFileToString("KOSync", epubPath + ".meta.json", 2 * 1024, meta.extraJson);
     progress.metadata = std::move(meta);
   }
+  return progress;
+}
+
+void KOReaderSyncActivity::performUpload() {
+  {
+    RenderLock lock(*this);
+    state = UPLOADING;
+    statusMessage = tr(STR_UPLOAD_PROGRESS);
+  }
+  requestUpdateAndWait();
+
+  // The Epub is released before the sync network calls and is only reloaded on the
+  // remote-progress path (performSync). When uploading from NO_REMOTE_PROGRESS the
+  // Epub is still null, so reload it for the metadata; buildUploadProgress guards a null Epub.
+  if (KOREADER_STORE.getSendMetadata()) ensureEpubLoaded();
+  // localProgress was pre-computed in EpubReaderActivity before the Epub was released.
+  KOReaderProgress progress = buildUploadProgress(documentHash, localProgress, localPosition, epubPath, epub.get());
 
   // Release the Epub before the network call so the TLS handshake has enough free heap
   // (consistent with the release-before-sync pattern in performSync); nothing below needs it.
@@ -453,7 +472,7 @@ void KOReaderSyncActivity::onEnter() {
   app.setScreen(&KOReaderSyncActivity::resultScreen, this);
 
   // Check for credentials first (plugin-events-only mode needs none).
-  if (!pluginEventsOnly && !KOREADER_STORE.hasCredentials()) {
+  if (mode != Mode::PluginEventsOnly && !KOREADER_STORE.hasCredentials()) {
     state = NO_CREDENTIALS;
     requestUpdate();
     return;
@@ -471,7 +490,10 @@ void KOReaderSyncActivity::onEnter() {
 
   // Launch WiFi selection subactivity
   LOG_DBG("KOSync", "Launching WifiSelectionActivity...");
-  startActivityForResult(std::make_unique<WifiSelectionActivity>(renderer, mappedInput),
+  // The open check must not block the book on the network picker.
+  const auto wifiMode = mode == Mode::AutoPull ? WifiSelectionActivity::ConnectMode::SavedOnly
+                                                  : WifiSelectionActivity::ConnectMode::SavedThenList;
+  startActivityForResult(std::make_unique<WifiSelectionActivity>(renderer, mappedInput, wifiMode),
                          [this](const ActivityResult& result) { onWifiSelectionComplete(!result.isCancelled); });
 }
 
