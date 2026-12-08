@@ -26,6 +26,8 @@
 #include "components/UITheme.h"
 #include "components/UiAppHelpers.h"  // list icons for the compare rows
 #include "fontIds.h"
+#include "WifiCredentialStore.h"
+#include "network/HeadlessWifiJoin.h"
 #include "network/WifiPowerSaveGuard.h"
 #include "util/PluginEvents.h"
 #include "util/PluginHttp.h"
@@ -489,12 +491,19 @@ void KOReaderSyncActivity::onEnter() {
     return;
   }
 
+  // The auto pull joins with no screen at all, so the book page stays up.
+  if (mode == Mode::AutoPull) {
+    {
+      RenderLock lock(*this);  // the store reads the SD card, which shares SPI with the panel
+      WIFI_STORE.loadFromFile();
+    }
+    onWifiSelectionComplete(headlesswifi::joinSavedNetwork("auto pull"));
+    return;
+  }
+
   // Launch WiFi selection subactivity
   LOG_DBG("KOSync", "Launching WifiSelectionActivity...");
-  // The open check must not block the book on the network picker.
-  const auto wifiMode = mode == Mode::AutoPull ? WifiSelectionActivity::ConnectMode::SavedOnly
-                                                  : WifiSelectionActivity::ConnectMode::SavedThenList;
-  startActivityForResult(std::make_unique<WifiSelectionActivity>(renderer, mappedInput, wifiMode),
+  startActivityForResult(std::make_unique<WifiSelectionActivity>(renderer, mappedInput),
                          [this](const ActivityResult& result) { onWifiSelectionComplete(!result.isCancelled); });
 }
 
@@ -691,6 +700,9 @@ void KOReaderSyncActivity::buildResultScreen(UiScreen& screen) {
 }
 
 void KOReaderSyncActivity::render(RenderLock&&) {
+  // An auto pull draws nothing: the reader's page stays on the panel until the
+  // reader comes back.
+  if (mode == Mode::AutoPull) return;
   renderer.clearScreen();
 
   Rect screen = UITheme::getInstance().getScreenSafeArea(renderer, true, false);

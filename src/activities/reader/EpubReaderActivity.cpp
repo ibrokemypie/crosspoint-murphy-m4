@@ -65,6 +65,7 @@
 #include "clippings/ClippingText.h"
 #include "clippings/ClippingsManager.h"
 #include "components/UITheme.h"
+#include "network/HeadlessWifiJoin.h"
 #include "network/WifiPowerSaveGuard.h"
 #include "fontIds.h"
 #include "util/BookmarkUtil.h"
@@ -1439,7 +1440,7 @@ bool EpubReaderActivity::autoSyncAllowed(const bool renderLockHeld) {
   return true;
 }
 
-void EpubReaderActivity::autoPushProgress(const char* reason, const bool showPopup) {
+void EpubReaderActivity::autoPushProgress(const char* reason) {
   // Both callers (onExit, prepareForSleep) run under ActivityManager's RenderLock,
   // which is not recursive: nothing below may take it again.
   if (!epub || !autoSyncAllowed(/*renderLockHeld=*/true)) return;
@@ -1449,8 +1450,6 @@ void EpubReaderActivity::autoPushProgress(const char* reason, const bool showPop
   // One join of the last network that worked, bounded like the reader's
   // auto-join, and a hard budget before each HTTP call (each has its own
   // 15 s client timeout). Any miss logs and returns; sleep or exit carries on.
-  constexpr unsigned long AUTO_PUSH_JOIN_MS = 15000;
-  constexpr unsigned long AUTO_PUSH_JOIN_RETRY_GAP_MS = 2000;
   constexpr unsigned long AUTO_PUSH_BUDGET_MS = 25000;
   const unsigned long startedAt = millis();
   const bool wasConnected = WiFi.status() == WL_CONNECTED;
@@ -1461,7 +1460,7 @@ void EpubReaderActivity::autoPushProgress(const char* reason, const bool showPop
   const size_t frameSize = renderer.getBufferSize();
   auto* const frameCopy = static_cast<uint8_t*>(heap_caps_malloc(frameSize, MALLOC_CAP_SPIRAM));
   if (frameCopy) memcpy(frameCopy, renderer.getFrameBuffer(), frameSize);
-  if (showPopup) GUI.drawPopup(renderer, tr(STR_SYNC_PROGRESS));
+  // Nothing is drawn: the book page stays on screen while it syncs.
 
   const CrossPointPosition localPos = getCurrentPosition();
   SavedProgressPosition localKoPos;
@@ -1470,35 +1469,7 @@ void EpubReaderActivity::autoPushProgress(const char* reason, const bool showPop
     localKoPos = ProgressMapper::toSavedProgress(epub, localPos);
   }
 
-  bool connected = wasConnected;
-  if (!connected) {
-    const auto cred = WIFI_STORE.findCredential(WIFI_STORE.getLastConnectedSsid());
-    if (cred) {
-      WiFi.persistent(false);
-      WiFi.mode(WIFI_STA);
-      WiFi.begin(cred->ssid.c_str(), cred->password.c_str());
-      const unsigned long joinStart = millis();
-      unsigned long lastBegin = joinStart;
-      while (WiFi.status() != WL_CONNECTED) {
-        const wl_status_t status = WiFi.status();
-        const unsigned long now = millis();
-        if (status == WL_CONNECT_FAILED || status == WL_NO_SSID_AVAIL) {
-          const auto action = koautosync::onJoinFailureStatus(now - joinStart, now - lastBegin, AUTO_PUSH_JOIN_MS,
-                                                              AUTO_PUSH_JOIN_RETRY_GAP_MS);
-          if (action == koautosync::JoinFailure::GiveUp) break;
-          if (action == koautosync::JoinFailure::Retry) {
-            WiFi.disconnect();
-            WiFi.begin(cred->ssid.c_str(), cred->password.c_str());
-            lastBegin = now;
-          }
-        } else if (now - joinStart >= AUTO_PUSH_JOIN_MS) {
-          break;
-        }
-        delay(100);
-      }
-      connected = WiFi.status() == WL_CONNECTED;
-    }
-  }
+  const bool connected = wasConnected || headlesswifi::joinSavedNetwork(reason);
 
   if (!connected) {
     LOG_INF("KOSync", "Auto push (%s) skipped: saved network did not connect", reason);
@@ -1565,8 +1536,8 @@ void EpubReaderActivity::autoPushProgress(const char* reason, const bool showPop
 void EpubReaderActivity::prepareForSleep() {
   if (!autoPushHandled) {
     autoPushHandled = true;
-    // ActivityManager::prepareForSleep holds the RenderLock; no popup on the way to sleep.
-    autoPushProgress("sleep", /*showPopup=*/false);
+    // ActivityManager::prepareForSleep holds the RenderLock.
+    autoPushProgress("sleep");
   }
   ReaderActivity::prepareForSleep();
 }
@@ -1575,7 +1546,7 @@ void EpubReaderActivity::onExit() {
   // ActivityManager calls onExit with its RenderLock held.
   if (!autoPushHandled) {
     autoPushHandled = true;
-    autoPushProgress("close", /*showPopup=*/true);
+    autoPushProgress("close");
   }
   ReaderActivity::onExit();
 }

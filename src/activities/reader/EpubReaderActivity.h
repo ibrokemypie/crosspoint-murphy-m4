@@ -220,8 +220,8 @@ class EpubReaderActivity final : public ReaderActivity {
   // Auto sync (pull on open, push on close and sleep) is on, has credentials, a saved network and battery.
   bool autoSyncAllowed(bool renderLockHeld = false);
   // Pushes the current position without UI, if the server is not ahead. Bounded: one
-  // saved-network join (AUTO_PUSH_JOIN_MS) plus the HTTP timeouts. Logs and returns on any failure.
-  void autoPushProgress(const char* reason, bool showPopup);
+  // saved-network join (headlesswifi, no screen) plus the HTTP timeouts. Logs and returns on any failure.
+  void autoPushProgress(const char* reason);
   void prepareForSleep() override;
   void onExit() override;
   bool launchKOReaderSync(bool checkOnOpen = false);
