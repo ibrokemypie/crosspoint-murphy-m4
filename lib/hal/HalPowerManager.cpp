@@ -9,6 +9,7 @@
 
 #include <cassert>
 
+#include "AdcBatteryFilter.h"
 #include "HalGPIO.h"
 
 #if FREEINK_DEVICE_EEGO_A4 || FREEINK_DEVICE_PICCO
@@ -223,13 +224,30 @@ uint16_t HalPowerManager::getBatteryPercentage() const {
     return _batteryCachedPercent;
   }
 
-  // smooth the battery %.
-  if (_batteryCachedPercent == 0) {
-    _batteryCachedPercent = 10 * battery.readPercentage();
-  } else {
-    _batteryCachedPercent = (_batteryCachedPercent * 9 + battery.readPercentage() * 10) / 10;
+  // Boards whose percent is not the plain Li-ion ADC curve (Picco's LiHV
+  // tables, the M5 PMIC) keep the SDK's own reading.
+  if (BoardConfig::isPicco() || BoardConfig::isM5StackPaperColor() || BoardConfig::isPaperMono() ||
+      BoardConfig::ACTIVE.batteryAdc < 0) {
+    if (_batteryCachedPercent == 0) {
+      _batteryCachedPercent = 10 * battery.readPercentage();
+    } else {
+      _batteryCachedPercent = (_batteryCachedPercent * 9 + battery.readPercentage() * 10) / 10;
+    }
+    return _batteryCachedPercent / 10;
   }
-  return _batteryCachedPercent / 10;
+
+  // ADC boards: smooth the millivolts over time and interpolate the percent
+  // (AdcBatteryFilter.h explains why not the SDK's 10% steps).
+  static adcbattery::Filter filter(BATTERY_POLL_MS);
+  const unsigned long now = millis();
+  if (!filter.due(now)) return _batteryCachedPercent;
+  const uint16_t sampleMv =
+      adcbattery::median3(battery.readMillivolts(), battery.readMillivolts(), battery.readMillivolts());
+  filter.addSample(now, sampleMv);
+  _batteryCachedPercent = filter.percent();
+  LOG_INF("PWR", "Battery: sample %u mV, smoothed %u mV, %d%%", sampleMv,
+          static_cast<unsigned>(filter.millivolts() + 0.5f), _batteryCachedPercent);
+  return _batteryCachedPercent;
 }
 
 HalPowerManager::Lock::Lock() {
