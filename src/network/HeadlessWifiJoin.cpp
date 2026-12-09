@@ -12,7 +12,7 @@
 
 namespace headlesswifi {
 
-bool joinSavedNetwork(const char* reason) {
+bool joinSavedNetwork(const char* reason, const unsigned long timeoutMs) {
   if (WiFi.status() == WL_CONNECTED) return true;
 
   auto cred = WIFI_STORE.findCredential(WIFI_STORE.getLastConnectedSsid());
@@ -51,7 +51,7 @@ bool joinSavedNetwork(const char* reason) {
     const unsigned long now = millis();
     if (status == WL_CONNECT_FAILED || status == WL_NO_SSID_AVAIL) {
       const auto action =
-          koautosync::onJoinFailureStatus(now - joinStart, now - lastBegin, AUTO_JOIN_TIMEOUT_MS, AUTO_JOIN_RETRY_GAP_MS);
+          koautosync::onJoinFailureStatus(now - joinStart, now - lastBegin, timeoutMs, AUTO_JOIN_RETRY_GAP_MS);
       if (action == koautosync::JoinFailure::GiveUp) break;
       if (action == koautosync::JoinFailure::Retry) {
         LOG_DBG("WIFI", "Join status %d after %lu ms; retrying %s", static_cast<int>(status), now - joinStart,
@@ -60,7 +60,7 @@ bool joinSavedNetwork(const char* reason) {
         begin();
         lastBegin = now;
       }
-    } else if (now - joinStart >= AUTO_JOIN_TIMEOUT_MS) {
+    } else if (now - joinStart >= timeoutMs) {
       break;
     }
     delay(100);

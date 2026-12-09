@@ -120,4 +120,14 @@ class KOReaderSyncClient {
 
   /** HTTP status code from the last request (for diagnostics). */
   static int lastHttpCode;
+
+  /**
+   * Bounds getProgress/updateProgress by a millis() deadline: each request's
+   * timeout shrinks to what is left and the connect aborts once it passes.
+   * 0 (the default) means no deadline.
+   */
+  static void setDeadline(unsigned long atMillis) { deadlineMs = atMillis; }
+
+ private:
+  static unsigned long deadlineMs;
 };

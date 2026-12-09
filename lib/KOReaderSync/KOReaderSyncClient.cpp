@@ -10,6 +10,7 @@
 #include "KOReaderCredentialStore.h"
 
 int KOReaderSyncClient::lastHttpCode = 0;
+unsigned long KOReaderSyncClient::deadlineMs = 0;
 
 namespace {
 // Device identifier for CrossPoint reader
@@ -39,6 +40,25 @@ void applyCustomHeaders(freeink::SecureHttpClient& http) {
   for (const auto& header : KOREADER_STORE.getCustomHeaders()) {
     if (!header.name.empty()) http.addHeader(header.name, header.value);
   }
+}
+
+// Sends the request, collecting the body. With a deadline the request's
+// timeout is cut to the time left and the connect aborts once it passes; a
+// deadline already past fails without sending.
+int sendBounded(freeink::SecureHttpClient& http, const char* method, const std::string& payload,
+                const unsigned long deadlineMs, std::string& body) {
+  const auto collect = [&body](const uint8_t* data, const size_t len) {
+    body.append(reinterpret_cast<const char*>(data), len);
+    return true;
+  };
+  const auto* bytes = reinterpret_cast<const uint8_t*>(payload.data());
+  if (deadlineMs == 0) return http.sendRequest(method, bytes, payload.size(), collect);
+  const long left = static_cast<long>(deadlineMs - millis());
+  if (left <= 0) return -1;
+  constexpr long DEFAULT_TIMEOUT_MS = 15000;
+  http.setTimeout(static_cast<uint32_t>(left < DEFAULT_TIMEOUT_MS ? left : DEFAULT_TIMEOUT_MS));
+  return http.sendRequest(method, bytes, payload.size(), collect,
+                          [deadlineMs] { return static_cast<long>(deadlineMs - millis()) <= 0; });
 }
 
 // True when free heap is too low to risk a TLS handshake.
@@ -147,7 +167,8 @@ KOReaderSyncClient::Error KOReaderSyncClient::getProgress(const std::string& doc
   }
   applyCustomHeaders(http);
   applyAuthHeaders(http);
-  const int httpCode = http.GET();
+  std::string responseBody;
+  const int httpCode = sendBounded(http, "GET", std::string(), deadlineMs, responseBody);
   lastHttpCode = httpCode;
 
   LOG_DBG("KOSync", "Get progress response: %d", httpCode);
@@ -168,7 +189,7 @@ KOReaderSyncClient::Error KOReaderSyncClient::getProgress(const std::string& doc
 
   if (httpCode >= 200 && httpCode < 300) {
     JsonDocument doc;
-    const DeserializationError error = deserializeJson(doc, http.getString().c_str());
+    const DeserializationError error = deserializeJson(doc, responseBody.c_str());
     http.end();
 
     if (error) {
@@ -282,7 +303,8 @@ KOReaderSyncClient::Error KOReaderSyncClient::updateProgress(const KOReaderProgr
   applyCustomHeaders(http);
   applyAuthHeaders(http);
   http.addHeader("Content-Type", "application/json");
-  const int httpCode = http.sendRequest("PUT", body);
+  std::string responseBody;
+  const int httpCode = sendBounded(http, "PUT", body, deadlineMs, responseBody);
   http.end();
   lastHttpCode = httpCode;
 

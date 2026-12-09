@@ -44,10 +44,8 @@
 #include "AutoSyncPolicy.h"
 #include "KOReaderCredentialStore.h"
 #include "KOReaderDocumentId.h"
-#include "KOReaderSyncClient.h"
 #include "KOReaderSyncActivity.h"
 #include "MappedInputManager.h"
-#include "ProgressComparison.h"
 #include "ProgressMapper.h"
 #include "QrDisplayActivity.h"
 #include "ReaderActivity.h"
@@ -65,8 +63,7 @@
 #include "clippings/ClippingText.h"
 #include "clippings/ClippingsManager.h"
 #include "components/UITheme.h"
-#include "network/HeadlessWifiJoin.h"
-#include "network/WifiPowerSaveGuard.h"
+#include "network/AutoSyncDrain.h"
 #include "fontIds.h"
 #include "util/BookmarkUtil.h"
 #include "util/ButtonNavigator.h"
@@ -1440,104 +1437,64 @@ bool EpubReaderActivity::autoSyncAllowed(const bool renderLockHeld) {
   return true;
 }
 
-void EpubReaderActivity::autoPushProgress(const char* reason) {
+void EpubReaderActivity::recordPendingSync(const char* reason) {
   // Both callers (onExit, prepareForSleep) run under ActivityManager's RenderLock,
-  // which is not recursive: nothing below may take it again.
-  if (!epub || !autoSyncAllowed(/*renderLockHeld=*/true)) return;
-  // A book that never laid out a page has no position worth sending.
-  if (!bookRemembered) return;
+  // which is not recursive: nothing below may take it again. No network here:
+  // the sleep-time drain (network/AutoSyncDrain) pushes the list.
+  if (!epub || !bookRemembered) return;  // a book that never laid out a page has no position worth sending
+  if (!koautosync::enabled(KOREADER_STORE.getAutoSync(), KOREADER_STORE.hasCredentials())) return;
 
-  // One join of the last network that worked, bounded like the reader's
-  // auto-join, and a hard budget before each HTTP call (each has its own
-  // 15 s client timeout). Any miss logs and returns; sleep or exit carries on.
-  constexpr unsigned long AUTO_PUSH_BUDGET_MS = 25000;
-  const unsigned long startedAt = millis();
-  const bool wasConnected = WiFi.status() == WL_CONNECTED;
-  LOG_INF("KOSync", "Auto push (%s): start (heap %u)", reason, (unsigned)ESP.getFreeHeap());
+  const std::string& path = epub->getPath();
+  koautosync::PendingBook book;
+  book.path = path;
+  book.document = KOREADER_STORE.getMatchMethod() == DocumentMatchMethod::FILENAME
+                      ? KOReaderDocumentId::calculateFromFilename(path)
+                      : KOReaderDocumentId::calculate(path);
+  if (book.document.empty()) {
+    LOG_ERR("KOSync", "Pending sync (%s) skipped: document hash failed", reason);
+    return;
+  }
 
-  // The mapper borrows the framebuffer; keep the page (and a Quick Resume sleep
-  // frame) intact by copying it out and back.
+  // The XPath needs this book's section layout, so it is computed now, while the
+  // book is open. The mapper borrows the framebuffer; keep the page (and a Quick
+  // Resume sleep frame) intact by copying it out and back.
   const size_t frameSize = renderer.getBufferSize();
   auto* const frameCopy = static_cast<uint8_t*>(heap_caps_malloc(frameSize, MALLOC_CAP_SPIRAM));
   if (frameCopy) memcpy(frameCopy, renderer.getFrameBuffer(), frameSize);
-  // Nothing is drawn: the book page stays on screen while it syncs.
-
   const CrossPointPosition localPos = getCurrentPosition();
-  SavedProgressPosition localKoPos;
+  SavedProgressPosition koPos;
   {
     GfxRenderer::FrameBufferLoan loan(renderer);
-    localKoPos = ProgressMapper::toSavedProgress(epub, localPos);
-  }
-
-  const bool connected = wasConnected || headlesswifi::joinSavedNetwork(reason);
-
-  if (!connected) {
-    LOG_INF("KOSync", "Auto push (%s) skipped: saved network did not connect", reason);
-  } else if (millis() - startedAt > AUTO_PUSH_BUDGET_MS) {
-    LOG_INF("KOSync", "Auto push (%s) skipped: over its time budget before fetch", reason);
-  } else {
-    WiFi.setSleep(false);
-    const std::string& path = epub->getPath();
-    const std::string documentHash = KOREADER_STORE.getMatchMethod() == DocumentMatchMethod::FILENAME
-                                         ? KOReaderDocumentId::calculateFromFilename(path)
-                                         : KOReaderDocumentId::calculate(path);
-    KOReaderProgress remote{};
-    const auto getResult =
-        documentHash.empty() ? KOReaderSyncClient::NETWORK_ERROR : KOReaderSyncClient::getProgress(documentHash, remote);
-    if (documentHash.empty()) {
-      LOG_ERR("KOSync", "Auto push (%s) skipped: document hash failed", reason);
-    } else if (getResult != KOReaderSyncClient::OK && getResult != KOReaderSyncClient::NOT_FOUND) {
-      LOG_ERR("KOSync", "Auto push (%s) skipped: fetch failed: %s (http=%d)", reason,
-              KOReaderSyncClient::errorString(getResult), KOReaderSyncClient::lastHttpCode);
-    } else {
-      const bool remoteFound = getResult == KOReaderSyncClient::OK;
-      ProgressComparison comparison = ProgressComparison::Unknown;
-      if (remoteFound) {
-        GfxRenderer::FrameBufferLoan loan(renderer);
-        const SavedProgressPosition remoteKoPos = {remote.progress, remote.percentage};
-        const CrossPointPosition remotePos =
-            ProgressMapper::toCrossPoint(epub, remoteKoPos, renderer, localPos.spineIndex, localPos.totalPages);
-        comparison = compareProgress(localPos, localKoPos.percentage, remotePos, remote.percentage);
-      }
-      if (millis() - startedAt > AUTO_PUSH_BUDGET_MS) {
-        LOG_INF("KOSync", "Auto push (%s) skipped: over its time budget before upload", reason);
-      } else if (!koautosync::shouldPush(remoteFound, comparison)) {
-        LOG_INF("KOSync", "Auto push (%s) skipped: result=%d local=%.6f remote=%.6f", reason,
-                static_cast<int>(comparison), localKoPos.percentage, remote.percentage);
-      } else {
-        const KOReaderProgress progress =
-            KOReaderSyncActivity::buildUploadProgress(documentHash, localKoPos, localPos, path, epub.get());
-        KOReaderSyncClient::Error putResult;
-        {
-          WifiPowerSaveGuard psGuard;
-          putResult = KOReaderSyncClient::updateProgress(progress);
-        }
-        if (putResult == KOReaderSyncClient::OK) {
-          LOG_INF("KOSync", "Auto push (%s): uploaded %.6f %s", reason, localKoPos.percentage, localKoPos.xpath.c_str());
-        } else {
-          LOG_ERR("KOSync", "Auto push (%s) failed: %s (http=%d)", reason, KOReaderSyncClient::errorString(putResult),
-                  KOReaderSyncClient::lastHttpCode);
-        }
-      }
-    }
-  }
-
-  // Leave the radio as it was found; sleep tears it down again anyway.
-  if (!wasConnected && WiFi.getMode() != WIFI_MODE_NULL) {
-    WiFi.disconnect(true);
-    WiFi.mode(WIFI_OFF);
+    koPos = ProgressMapper::toSavedProgress(epub, localPos);
   }
   if (frameCopy) {
     memcpy(renderer.getFrameBuffer(), frameCopy, frameSize);
     heap_caps_free(frameCopy);
   }
+
+  book.xpath = koPos.xpath;
+  book.percentage = koPos.percentage;
+  book.spineIndex = localPos.spineIndex;
+  book.pageNumber = localPos.pageNumber;
+  book.totalPages = localPos.totalPages;
+  book.paragraphIndex = localPos.hasParagraphIndex ? localPos.paragraphIndex : 0;
+  book.title = epub->getTitle();
+  book.author = epub->getAuthor();
+  autosyncdrain::recordPending(book);
 }
 
 void EpubReaderActivity::prepareForSleep() {
+  // ActivityManager::prepareForSleep holds the RenderLock.
   if (!autoPushHandled) {
     autoPushHandled = true;
-    // ActivityManager::prepareForSleep holds the RenderLock.
-    autoPushProgress("sleep");
+    recordPendingSync("sleep");
+    // The drain goes online next: give the TLS handshake the heap the open
+    // chapter's caches hold, as the manual sync does. The section and the book
+    // stay, since the sleep screen and plugin events still read the position;
+    // deep sleep restarts the device, so nothing has to be rebuilt.
+    discardOverlayPage();
+    ImageBlock::releaseRenderCache();
+    if (auto* fcm = renderer.getFontCacheManager()) fcm->releaseSdFontCaches();
   }
   ReaderActivity::prepareForSleep();
 }
@@ -1546,7 +1503,7 @@ void EpubReaderActivity::onExit() {
   // ActivityManager calls onExit with its RenderLock held.
   if (!autoPushHandled) {
     autoPushHandled = true;
-    autoPushProgress("close");
+    recordPendingSync("close");
   }
   ReaderActivity::onExit();
 }

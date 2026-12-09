@@ -43,8 +43,8 @@ class EpubReaderActivity final : public ReaderActivity {
   bool pendingSyncSaveError = false;
   // Set when the user opened this book; cleared once the open check has run.
   bool syncCheckPending = false;
-  // Set once this book was pushed (before sleep), or when the reader hands over to
-  // KOReaderSyncActivity, so onExit does not push again.
+  // Set once this book was recorded for the sleep push, or when the reader hands
+  // over to KOReaderSyncActivity, so onExit does not record it again.
   bool autoPushHandled = false;
   uint8_t pageLoadRetryCount = 0;
   static constexpr uint8_t MAX_PAGE_LOAD_RETRIES = 3;
@@ -219,9 +219,9 @@ class EpubReaderActivity final : public ReaderActivity {
   void applyProgressChange(const ProgressChangeResult& progress);
   // Auto sync (pull on open, push on close and sleep) is on, has credentials, a saved network and battery.
   bool autoSyncAllowed(bool renderLockHeld = false);
-  // Pushes the current position without UI, if the server is not ahead. Bounded: one
-  // saved-network join (headlesswifi, no screen) plus the HTTP timeouts. Logs and returns on any failure.
-  void autoPushProgress(const char* reason);
+  // Records this book's KOSync position in the pending list on the SD card, for
+  // the sleep-time drain to push. No network: it runs on the way out of the book.
+  void recordPendingSync(const char* reason);
   void prepareForSleep() override;
   void onExit() override;
   bool launchKOReaderSync(bool checkOnOpen = false);
