@@ -3,6 +3,7 @@
 #include <HalGPIO.h>
 
 #include "util/HomeButtonInput.h"
+#include "util/InputStallGuard.h"
 #include "util/PowerButtonClickInput.h"
 #include "util/PowerButtonInput.h"
 #include "util/RemoteButtonInput.h"
@@ -193,5 +194,8 @@ class MappedInputManager {
   mutable unsigned long touchHeldOverrideMs = 0;
   mutable unsigned long touchHeldOverrideAt = 0;
   mutable uint16_t longPressFiredButtons = 0;
+  mutable InputStallGuard inputStallGuard;
+  // After a stalled loop: drop every press still down (InputStallGuard.h).
+  void discardHeldPresses() const;
   mutable uint16_t suppressedReleaseButtons = 0;
 };

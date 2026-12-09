@@ -4,6 +4,7 @@
 #include <FreeInkUICore.h>
 #include <GfxRenderer.h>
 #include <HalHaptics.h>
+#include <Logging.h>
 
 #include <algorithm>
 #include <cstdlib>
@@ -16,7 +17,9 @@ namespace fui = freeink::ui;
 
 void MappedInputManager::update(const bool deferHomeButtonAction) const {
   remoteInput.reset();
+  const bool stalled = inputStallGuard.update(millis());
   gpio.update();
+  if (stalled) discardHeldPresses();
   const bool powerHeld = gpio.isPressed(HalGPIO::BTN_POWER);
   const bool powerReleased = gpio.wasReleased(HalGPIO::BTN_POWER);
   const bool sharedConfirmRelease =
@@ -127,6 +130,26 @@ void MappedInputManager::update(const bool deferHomeButtonAction) const {
   for (uint8_t value = 0; value <= static_cast<uint8_t>(Button::ScreenDown); ++value) {
     if (!isPressed(static_cast<Button>(value))) longPressFiredButtons &= ~(1u << value);
   }
+}
+
+void MappedInputManager::discardHeldPresses() const {
+  // Whatever is down now was pressed before the stall, so its hold time is the
+  // stall's length: drop the press whole. Power never requests sleep or a
+  // short click from it; other keys fire no long-press and lose their release.
+  bool discarded = false;
+  if (isPowerHeld()) {
+    powerButtonInput.consume();
+    resetPowerButtonInput();
+    discarded = true;
+  }
+  for (uint8_t value = 0; value <= static_cast<uint8_t>(Button::ScreenDown); ++value) {
+    const auto button = static_cast<Button>(value);
+    if (!isPressed(button)) continue;
+    longPressFiredButtons |= 1u << value;
+    suppressNextRelease(button);
+    discarded = true;
+  }
+  if (discarded) LOG_INF("INPUT", "Loop stalled with a key down; that press is discarded");
 }
 
 bool MappedInputManager::isNavDirectionSwapped() const {
