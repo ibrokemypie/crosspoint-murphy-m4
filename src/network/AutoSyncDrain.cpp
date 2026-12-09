@@ -14,6 +14,7 @@
 #include "WifiCredentialStore.h"
 #include "activities/RenderLock.h"
 #include "activities/reader/KOReaderSyncActivity.h"
+#include "network/AutoPullProbe.h"
 #include "network/HeadlessWifiJoin.h"
 #include "network/WifiPowerSaveGuard.h"
 
@@ -43,9 +44,9 @@ void saveList(const std::vector<koautosync::PendingBook>& list) {
   }
 }
 
-koautosync::PushOutcome pushOne(const koautosync::PendingBook& book) {
+koautosync::PushOutcome pushOne(const koautosync::PendingBook& book, const KOReaderRequestBounds& bounds) {
   KOReaderProgress remote{};
-  const auto getResult = KOReaderSyncClient::getProgress(book.document, remote);
+  const auto getResult = KOReaderSyncClient::getProgress(book.document, remote, bounds);
   if (getResult != KOReaderSyncClient::OK && getResult != KOReaderSyncClient::NOT_FOUND) {
     LOG_ERR("KOSync", "Sleep push %s: fetch failed: %s (http=%d)", book.path.c_str(),
             KOReaderSyncClient::errorString(getResult), KOReaderSyncClient::lastHttpCode);
@@ -77,7 +78,7 @@ koautosync::PushOutcome pushOne(const koautosync::PendingBook& book) {
   KOReaderSyncClient::Error putResult;
   {
     WifiPowerSaveGuard psGuard;
-    putResult = KOReaderSyncClient::updateProgress(progress);
+    putResult = KOReaderSyncClient::updateProgress(progress, bounds);
   }
   if (putResult != KOReaderSyncClient::OK) {
     LOG_ERR("KOSync", "Sleep push %s: upload failed: %s (http=%d)", book.path.c_str(),
@@ -130,6 +131,11 @@ void drainOnSleep() {
 
   LOG_INF("KOSync", "Sleep drain: %u book(s) to push (heap %u)", static_cast<unsigned>(list.size()),
           static_cast<unsigned>(ESP.getFreeHeap()));
+  // An open-time probe still winding down owns the radio until it finishes.
+  if (autopull::inFlight() && !autopull::waitIdle(msLeft())) {
+    LOG_INF("KOSync", "Sleep drain: auto pull probe still running; books wait for next sleep");
+    return;
+  }
   const bool wasConnected = WiFi.status() == WL_CONNECTED;
   const unsigned long joinBudget = std::min(msLeft(), headlesswifi::AUTO_JOIN_TIMEOUT_MS);
   if (!wasConnected && !headlesswifi::joinSavedNetwork("sleep drain", joinBudget)) {
@@ -137,10 +143,11 @@ void drainOnSleep() {
             static_cast<unsigned>(list.size()));
   } else {
     WiFi.setSleep(false);
-    KOReaderSyncClient::setDeadline(deadline);
+    KOReaderRequestBounds bounds;
+    bounds.deadlineMs = deadline;
     const auto result = koautosync::drainPending(
-        list, [&msLeft] { return msLeft() == 0; }, pushOne);
-    KOReaderSyncClient::setDeadline(0);
+        list, [&msLeft] { return msLeft() == 0; },
+        [&bounds](const koautosync::PendingBook& book) { return pushOne(book, bounds); });
     LOG_INF("KOSync", "Sleep drain: pushed %u, skipped %u, failed %u, not reached %u in %lu ms",
             static_cast<unsigned>(result.pushed), static_cast<unsigned>(result.skipped),
             static_cast<unsigned>(result.failed), static_cast<unsigned>(result.notReached), millis() - startedAt);

@@ -5,6 +5,8 @@
 #include <string>
 #include <vector>
 
+#include "ProgressComparison.h"
+
 // Books whose progress still has to reach the sync server. Leaving a book
 // records it here without touching the network; the next sleep joins Wi-Fi
 // once and pushes every entry (autosync-pending on the SD card). Kept free of
@@ -42,11 +44,22 @@ std::vector<PendingBook> parsePending(const std::string& text);
 // or -1 when it names none.
 int spineFromXPath(const std::string& xpath);
 
-// Newer-only push decision for a book that is no longer open: chapters are
-// compared from the XPaths, then the percentages. Pushes when the server has
-// no record or this device is ahead.
+// Compares two KOSync positions without the book open: the same XPath is the
+// same place (devices compute its percentage differently), else chapters
+// from the XPaths, then the percentages.
+ProgressComparison compareKoPositions(const std::string& localXPath, float localPercentage,
+                                      const std::string& remoteXPath, float remotePercentage);
+
+// Newer-only push decision for a book that is no longer open
+// (compareKoPositions). Pushes when the server has no record or this device
+// is ahead.
 bool shouldPushPending(const PendingBook& local, bool remoteFound, const std::string& remoteXPath,
                        float remotePercentage);
+
+// Whether the open-time probe should hand over to the visible pull: only when
+// the server has a record and it is ahead of this device (compareKoPositions).
+bool probeFoundRemoteAhead(const std::string& localXPath, float localPercentage, bool remoteFound,
+                           const std::string& remoteXPath, float remotePercentage);
 
 enum class PushOutcome : uint8_t { Pushed, Skipped, Failed };
 

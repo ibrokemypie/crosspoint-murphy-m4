@@ -28,4 +28,8 @@ namespace koautosync {
 
 bool restartAfterSync(const bool autoPull, const bool positionApplied) { return !autoPull || positionApplied; }
 
+bool fetchAlternateRecord(const bool smartSync, const bool autoPull, const bool primaryNotFound) {
+  return smartSync && (!autoPull || primaryNotFound);
+}
+
 }  // namespace koautosync

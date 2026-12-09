@@ -12,7 +12,7 @@
 
 namespace headlesswifi {
 
-bool joinSavedNetwork(const char* reason, const unsigned long timeoutMs) {
+bool joinSavedNetwork(const char* reason, const unsigned long timeoutMs, const std::function<bool()>& abort) {
   if (WiFi.status() == WL_CONNECTED) return true;
 
   auto cred = WIFI_STORE.findCredential(WIFI_STORE.getLastConnectedSsid());
@@ -61,6 +61,10 @@ bool joinSavedNetwork(const char* reason, const unsigned long timeoutMs) {
         lastBegin = now;
       }
     } else if (now - joinStart >= timeoutMs) {
+      break;
+    }
+    if (abort && abort()) {
+      LOG_INF("WIFI", "Headless join (%s): aborted after %lu ms", reason, now - joinStart);
       break;
     }
     delay(100);

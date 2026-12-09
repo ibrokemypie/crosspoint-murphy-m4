@@ -20,6 +20,10 @@
 #include "ReaderToolbarUi.h"
 #include "components/OptionPopup.h"
 
+namespace autopull {
+class Probe;
+}
+
 class EpubReaderActivity final : public ReaderActivity {
   std::shared_ptr<Epub> epub;
   std::unique_ptr<Epub::SyncMetadata> vocabularyMetadata;
@@ -46,6 +50,8 @@ class EpubReaderActivity final : public ReaderActivity {
   // Set once this book was recorded for the sleep push, or when the reader hands
   // over to KOReaderSyncActivity, so onExit does not record it again.
   bool autoPushHandled = false;
+  std::shared_ptr<autopull::Probe> openProbe;
+  bool probeStartedRadio = false;
   uint8_t pageLoadRetryCount = 0;
   static constexpr uint8_t MAX_PAGE_LOAD_RETRIES = 3;
   bool automaticPageTurnActive = false;
@@ -222,6 +228,17 @@ class EpubReaderActivity final : public ReaderActivity {
   // Records this book's KOSync position in the pending list on the SD card, for
   // the sleep-time drain to push. No network: it runs on the way out of the book.
   void recordPendingSync(const char* reason);
+  // This page's position and its KOSync form (hash-independent). Caller holds the RenderLock.
+  void computeKoPosition(CrossPointPosition& localPos, SavedProgressPosition& koPos);
+  std::string documentHashForSync() const;
+  // Open-time auto pull: a background probe (network/AutoPullProbe) asks the
+  // server while the reader keeps its input; only a server ahead hands over to
+  // the visible pull. Returns true when it replaced the reader.
+  bool startOpenProbe();
+  bool handleOpenProbe();
+  void endOpenProbe(bool keepRadio);
+  // Leaving the book or sleeping: stop the probe, briefly wait, drop the radio it raised.
+  void abandonOpenProbe();
   void prepareForSleep() override;
   void onExit() override;
   bool launchKOReaderSync(bool checkOnOpen = false);

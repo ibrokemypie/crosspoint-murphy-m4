@@ -49,3 +49,14 @@ TEST(AutoSyncPolicy, OnlyAPullThatMovedRestarts) {
   EXPECT_TRUE(koautosync::restartAfterSync(true, true));
   EXPECT_FALSE(koautosync::restartAfterSync(true, false));  // failed or no-op auto pull
 }
+
+TEST(AutoSyncPolicy, AlternateRecordOnlyForSmartSync) {
+  EXPECT_FALSE(koautosync::fetchAlternateRecord(false, false, false));
+  EXPECT_FALSE(koautosync::fetchAlternateRecord(false, true, true));
+  EXPECT_TRUE(koautosync::fetchAlternateRecord(true, false, false));  // manual smart sync: always both
+}
+
+TEST(AutoSyncPolicy, AutoPullFetchesAlternateOnlyWhenPrimaryMissing) {
+  EXPECT_FALSE(koautosync::fetchAlternateRecord(true, true, false));  // m4-serial-v4.log's wasted 2.4 s GET
+  EXPECT_TRUE(koautosync::fetchAlternateRecord(true, true, true));
+}

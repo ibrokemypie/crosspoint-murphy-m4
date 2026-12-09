@@ -63,6 +63,7 @@
 #include "clippings/ClippingText.h"
 #include "clippings/ClippingsManager.h"
 #include "components/UITheme.h"
+#include "network/AutoPullProbe.h"
 #include "network/AutoSyncDrain.h"
 #include "fontIds.h"
 #include "util/BookmarkUtil.h"
@@ -766,9 +767,13 @@ void EpubReaderActivity::loop() {
   // the local position comes from a laid-out page.
   if (syncCheckPending && bookRemembered) {
     syncCheckPending = false;
-    if (autoSyncAllowed() && launchKOReaderSync(true)) {
+    if (autoSyncAllowed() && startOpenProbe()) {
       return;
     }
+  }
+  // The probe runs beside the reader; act on its answer once it has one.
+  if (openProbe && openProbe->done() && handleOpenProbe()) {
+    return;
   }
 
   // The radio stopped for a chapter build: once the render task has let go of the lock, that page
@@ -1437,32 +1442,13 @@ bool EpubReaderActivity::autoSyncAllowed(const bool renderLockHeld) {
   return true;
 }
 
-void EpubReaderActivity::recordPendingSync(const char* reason) {
-  // Both callers (onExit, prepareForSleep) run under ActivityManager's RenderLock,
-  // which is not recursive: nothing below may take it again. No network here:
-  // the sleep-time drain (network/AutoSyncDrain) pushes the list.
-  if (!epub || !bookRemembered) return;  // a book that never laid out a page has no position worth sending
-  if (!koautosync::enabled(KOREADER_STORE.getAutoSync(), KOREADER_STORE.hasCredentials())) return;
-
-  const std::string& path = epub->getPath();
-  koautosync::PendingBook book;
-  book.path = path;
-  book.document = KOREADER_STORE.getMatchMethod() == DocumentMatchMethod::FILENAME
-                      ? KOReaderDocumentId::calculateFromFilename(path)
-                      : KOReaderDocumentId::calculate(path);
-  if (book.document.empty()) {
-    LOG_ERR("KOSync", "Pending sync (%s) skipped: document hash failed", reason);
-    return;
-  }
-
-  // The XPath needs this book's section layout, so it is computed now, while the
-  // book is open. The mapper borrows the framebuffer; keep the page (and a Quick
-  // Resume sleep frame) intact by copying it out and back.
+void EpubReaderActivity::computeKoPosition(CrossPointPosition& localPos, SavedProgressPosition& koPos) {
+  // Caller holds the RenderLock. The mapper borrows the framebuffer; keep the
+  // page (and a Quick Resume sleep frame) intact by copying it out and back.
   const size_t frameSize = renderer.getBufferSize();
   auto* const frameCopy = static_cast<uint8_t*>(heap_caps_malloc(frameSize, MALLOC_CAP_SPIRAM));
   if (frameCopy) memcpy(frameCopy, renderer.getFrameBuffer(), frameSize);
-  const CrossPointPosition localPos = getCurrentPosition();
-  SavedProgressPosition koPos;
+  localPos = getCurrentPosition();
   {
     GfxRenderer::FrameBufferLoan loan(renderer);
     koPos = ProgressMapper::toSavedProgress(epub, localPos);
@@ -1471,6 +1457,104 @@ void EpubReaderActivity::recordPendingSync(const char* reason) {
     memcpy(renderer.getFrameBuffer(), frameCopy, frameSize);
     heap_caps_free(frameCopy);
   }
+}
+
+std::string EpubReaderActivity::documentHashForSync() const {
+  const std::string& path = epub->getPath();
+  return KOREADER_STORE.getMatchMethod() == DocumentMatchMethod::FILENAME
+             ? KOReaderDocumentId::calculateFromFilename(path)
+             : KOReaderDocumentId::calculate(path);
+}
+
+bool EpubReaderActivity::startOpenProbe() {
+  // A page turner's radio holds heap the TLS handshake needs: keep the visible pull there.
+  if (bleturner::holdsHeap()) return launchKOReaderSync(true);
+  std::string hash;
+  {
+    RenderLock lock(*this);  // the hash reads the book from the SD card
+    hash = documentHashForSync();
+  }
+  if (hash.empty()) return false;
+  probeStartedRadio = WiFi.status() != WL_CONNECTED;
+  openProbe = autopull::Probe::start(hash);
+  if (!openProbe) return launchKOReaderSync(true);
+  LOG_INF("KOSync", "Auto pull probe started (heap %u)", static_cast<unsigned>(ESP.getFreeHeap()));
+  return false;  // the reader carries on while it runs
+}
+
+void EpubReaderActivity::endOpenProbe(const bool keepRadio) {
+  openProbe.reset();
+  if (keepRadio || !probeStartedRadio) return;
+  if (WiFi.getMode() != WIFI_MODE_NULL) {
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
+  }
+}
+
+bool EpubReaderActivity::handleOpenProbe() {
+  const bool remoteFound = openProbe->connected && openProbe->result == KOReaderSyncClient::OK;
+  if (!remoteFound) {
+    endOpenProbe(false);
+    return false;
+  }
+  CrossPointPosition localPos{};
+  SavedProgressPosition koPos;
+  {
+    RenderLock lock(*this);
+    computeKoPosition(localPos, koPos);
+  }
+  const KOReaderProgress& remote = openProbe->remote;
+  if (!koautosync::probeFoundRemoteAhead(koPos.xpath, koPos.percentage, true, remote.progress,
+                                         remote.percentage)) {
+    LOG_INF("KOSync", "Auto pull probe: server not ahead (local=%.6f remote=%.6f); staying", koPos.percentage,
+            remote.percentage);
+    endOpenProbe(false);
+    return false;
+  }
+  // The server is ahead: the visible pull maps and applies it, on the radio
+  // the probe already brought up, so it takes a moment rather than a join.
+  LOG_INF("KOSync", "Auto pull probe: server ahead (local=%.6f remote=%.6f); pulling", koPos.percentage,
+          remote.percentage);
+  endOpenProbe(true);
+  return launchKOReaderSync(true);
+}
+
+void EpubReaderActivity::abandonOpenProbe() {
+  if (!openProbe) return;
+  openProbe->abort();
+  // A join stops within 100 ms and a request at its next poll; past this the
+  // task finishes alone and sleep tears the radio down.
+  constexpr unsigned long ABANDON_WAIT_MS = 500;
+  const bool stopped = openProbe->waitDone(ABANDON_WAIT_MS);
+  if (!stopped) LOG_INF("KOSync", "Auto pull probe still running after leaving the book");
+  if (stopped) {
+    endOpenProbe(false);
+  } else {
+    openProbe.reset();
+  }
+}
+
+void EpubReaderActivity::recordPendingSync(const char* reason) {
+  // Both callers (onExit, prepareForSleep) run under ActivityManager's RenderLock,
+  // which is not recursive: nothing below may take it again. No network here:
+  // the sleep-time drain (network/AutoSyncDrain) pushes the list.
+  // A page on screen is enough: the exit can come in the same loop pass as the
+  // first paint, before rememberBookOnceRendered has run.
+  if (!epub || !(bookRemembered || pageRendered.load(std::memory_order_acquire))) return;
+  if (!koautosync::enabled(KOREADER_STORE.getAutoSync(), KOREADER_STORE.hasCredentials())) return;
+
+  koautosync::PendingBook book;
+  book.path = epub->getPath();
+  book.document = documentHashForSync();
+  if (book.document.empty()) {
+    LOG_ERR("KOSync", "Pending sync (%s) skipped: document hash failed", reason);
+    return;
+  }
+
+  // The XPath needs this book's section layout, so it is computed now, while the book is open.
+  CrossPointPosition localPos{};
+  SavedProgressPosition koPos;
+  computeKoPosition(localPos, koPos);
 
   book.xpath = koPos.xpath;
   book.percentage = koPos.percentage;
@@ -1485,6 +1569,7 @@ void EpubReaderActivity::recordPendingSync(const char* reason) {
 
 void EpubReaderActivity::prepareForSleep() {
   // ActivityManager::prepareForSleep holds the RenderLock.
+  abandonOpenProbe();
   if (!autoPushHandled) {
     autoPushHandled = true;
     recordPendingSync("sleep");
@@ -1501,6 +1586,7 @@ void EpubReaderActivity::prepareForSleep() {
 
 void EpubReaderActivity::onExit() {
   // ActivityManager calls onExit with its RenderLock held.
+  abandonOpenProbe();
   if (!autoPushHandled) {
     autoPushHandled = true;
     recordPendingSync("close");

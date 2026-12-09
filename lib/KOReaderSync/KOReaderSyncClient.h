@@ -1,4 +1,6 @@
 #pragma once
+
+#include <functional>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -70,6 +72,16 @@ struct KOReaderProgress {
  *   x-auth-user: username
  *   x-auth-key: MD5 hash of password
  */
+/**
+ * Limits on one request. deadlineMs (a millis() value, 0 = none) cuts the
+ * request's timeout to the time left and aborts the connect once it passes;
+ * abort, when set, stops the request as soon as it returns true.
+ */
+struct KOReaderRequestBounds {
+  unsigned long deadlineMs = 0;
+  std::function<bool()> abort;
+};
+
 class KOReaderSyncClient {
  public:
   enum Error {
@@ -104,14 +116,15 @@ class KOReaderSyncClient {
    * @param outProgress Output: the progress data
    * @return OK on success, NOT_FOUND if no progress exists, error code on failure
    */
-  static Error getProgress(const std::string& documentHash, KOReaderProgress& outProgress);
+  static Error getProgress(const std::string& documentHash, KOReaderProgress& outProgress,
+                           const KOReaderRequestBounds& bounds = {});
 
   /**
    * Update reading progress for a document.
    * @param progress The progress data to upload
    * @return OK on success, error code on failure
    */
-  static Error updateProgress(const KOReaderProgress& progress);
+  static Error updateProgress(const KOReaderProgress& progress, const KOReaderRequestBounds& bounds = {});
 
   /**
    * Get human-readable error message.
@@ -120,14 +133,4 @@ class KOReaderSyncClient {
 
   /** HTTP status code from the last request (for diagnostics). */
   static int lastHttpCode;
-
-  /**
-   * Bounds getProgress/updateProgress by a millis() deadline: each request's
-   * timeout shrinks to what is left and the connect aborts once it passes.
-   * 0 (the default) means no deadline.
-   */
-  static void setDeadline(unsigned long atMillis) { deadlineMs = atMillis; }
-
- private:
-  static unsigned long deadlineMs;
 };

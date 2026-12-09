@@ -5,7 +5,6 @@
 #include <cstdlib>
 
 #include "AutoSyncPolicy.h"
-#include "ProgressComparison.h"
 
 namespace koautosync {
 
@@ -140,12 +139,23 @@ int spineFromXPath(const std::string& xpath) {
   return static_cast<int>(n - 1);
 }
 
+ProgressComparison compareKoPositions(const std::string& localXPath, const float localPercentage,
+                                      const std::string& remoteXPath, const float remotePercentage) {
+  if (!localXPath.empty() && localXPath == remoteXPath) return ProgressComparison::Synchronized;
+  return compareProgress(positionFromXPath(localXPath), localPercentage, positionFromXPath(remoteXPath),
+                         remotePercentage);
+}
+
 bool shouldPushPending(const PendingBook& local, const bool remoteFound, const std::string& remoteXPath,
                        const float remotePercentage) {
   if (!remoteFound) return shouldPush(false, ProgressComparison::Unknown);
-  const ProgressComparison comparison = compareProgress(positionFromXPath(local.xpath), local.percentage,
-                                                        positionFromXPath(remoteXPath), remotePercentage);
-  return shouldPush(true, comparison);
+  return shouldPush(true, compareKoPositions(local.xpath, local.percentage, remoteXPath, remotePercentage));
+}
+
+bool probeFoundRemoteAhead(const std::string& localXPath, const float localPercentage, const bool remoteFound,
+                           const std::string& remoteXPath, const float remotePercentage) {
+  if (!remoteFound) return false;
+  return shouldPull(compareKoPositions(localXPath, localPercentage, remoteXPath, remotePercentage));
 }
 
 DrainResult drainPending(std::vector<PendingBook>& list, const std::function<bool()>& expired,

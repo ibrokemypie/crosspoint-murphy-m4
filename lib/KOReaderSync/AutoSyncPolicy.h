@@ -41,4 +41,8 @@ namespace koautosync {
 // position, so a failed or no-op pull returns to the book without a restart.
 bool restartAfterSync(bool autoPull, bool positionApplied);
 
+// Whether a sync also fetches the record under the other document id (smart
+// sync). An auto pull does so only when the configured id has no record.
+bool fetchAlternateRecord(bool smartSync, bool autoPull, bool primaryNotFound);
+
 }  // namespace koautosync

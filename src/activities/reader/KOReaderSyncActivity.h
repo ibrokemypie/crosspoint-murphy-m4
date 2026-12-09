@@ -99,6 +99,10 @@ class KOReaderSyncActivity final : public Activity, private UiAppHost {
   bool positionApplied = false;
 
   const Mode mode;
+  // The auto pull's one deadline over the join and its fetches (millis()).
+  static constexpr unsigned long AUTO_PULL_BUDGET_MS = 20000;
+  static constexpr unsigned long AUTO_PULL_JOIN_MS = 15000;
+  unsigned long autoPullDeadline = 0;
 
   void onWifiSelectionComplete(bool success);
   void performSync();

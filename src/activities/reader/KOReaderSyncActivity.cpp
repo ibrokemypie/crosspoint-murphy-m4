@@ -202,19 +202,25 @@ void KOReaderSyncActivity::performSync() {
 
   // Fetch remote progress. In smart mode, retain the alternate document-id
   // record until both records can be mapped after the Epub is reloaded.
-  auto result = KOReaderSyncClient::getProgress(documentHash, remoteProgress);
+  // An auto pull runs under one deadline, set when it began.
+  KOReaderRequestBounds bounds;
+  if (mode == Mode::AutoPull) bounds.deadlineMs = autoPullDeadline;
+  auto result = KOReaderSyncClient::getProgress(documentHash, remoteProgress, bounds);
   LOG_DBG("KOSync", "Primary remote (%s): result=%d http=%d doc=%s local=%.6f remote=%.6f xpath=%s",
           matchMethodName(primaryMethod), result, KOReaderSyncClient::lastHttpCode, documentHash.c_str(),
           localProgress.percentage, remoteProgress.percentage, remoteProgress.progress.c_str());
 
   KOReaderProgress alternateProgress;
   bool hasAlternateProgress = false;
-  if (smartSyncEnabled()) {
+  // An auto pull asks for the other document id only when the configured one
+  // has no record: it is unattended, and each fetch is a round trip she waits on.
+  if (koautosync::fetchAlternateRecord(smartSyncEnabled(), mode == Mode::AutoPull,
+                                       result == KOReaderSyncClient::NOT_FOUND)) {
     const DocumentMatchMethod altMethod = alternateMatchMethod(primaryMethod);
     const std::string altHash = calculateDocumentHashForMethod(epubPath, altMethod);
     if (!altHash.empty() && altHash != documentHash) {
       KOReaderProgress altProgress;
-      const auto altResult = KOReaderSyncClient::getProgress(altHash, altProgress);
+      const auto altResult = KOReaderSyncClient::getProgress(altHash, altProgress, bounds);
       LOG_DBG("KOSync", "Alternate remote (%s): result=%d http=%d doc=%s local=%.6f remote=%.6f xpath=%s",
               matchMethodName(altMethod), altResult, KOReaderSyncClient::lastHttpCode, altHash.c_str(),
               localProgress.percentage, altProgress.percentage, altProgress.progress.c_str());
@@ -483,6 +489,7 @@ void KOReaderSyncActivity::onEnter() {
 
   // Past this point every path uses WiFi.
   wifiActivated = true;
+  if (mode == Mode::AutoPull) autoPullDeadline = millis() + AUTO_PULL_BUDGET_MS;
 
   // Check if already connected (e.g. from settings page auth)
   if (WiFi.status() == WL_CONNECTED) {
@@ -497,7 +504,7 @@ void KOReaderSyncActivity::onEnter() {
       RenderLock lock(*this);  // the store reads the SD card, which shares SPI with the panel
       WIFI_STORE.loadFromFile();
     }
-    onWifiSelectionComplete(headlesswifi::joinSavedNetwork("auto pull"));
+    onWifiSelectionComplete(headlesswifi::joinSavedNetwork("auto pull", AUTO_PULL_JOIN_MS));
     return;
   }
 

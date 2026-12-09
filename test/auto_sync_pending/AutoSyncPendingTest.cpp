@@ -154,3 +154,23 @@ TEST(AutoSyncPending, DrainOfExpiredDeadlineTouchesNothing) {
   EXPECT_EQ(result.notReached, 1u);
   EXPECT_EQ(list.size(), 1u);
 }
+
+TEST(AutoSyncPending, SameXPathIsTheSamePlaceWhateverThePercentages) {
+  // m4-serial-v4.log: one XPath read 3.03% on a part-built chapter and 2.88% once built.
+  const std::string xp = "/body/DocFragment[8]/body/div[1]/p[29]/text()[1].107";
+  EXPECT_EQ(koautosync::compareKoPositions(xp, 0.030290f, xp, 0.028832f), ProgressComparison::Synchronized);
+  EXPECT_FALSE(koautosync::shouldPushPending(book("/a", 0.030290f, xp), true, xp, 0.028832f));
+  EXPECT_FALSE(koautosync::probeFoundRemoteAhead(xp, 0.028832f, true, xp, 0.030290f));
+}
+
+TEST(AutoSyncPending, EmptyXPathsAreNotTheSamePlace) {
+  EXPECT_EQ(koautosync::compareKoPositions("", 0.2f, "", 0.5f), ProgressComparison::RemoteAhead);
+}
+
+TEST(AutoSyncPending, ProbeHandsOverOnlyWhenServerAhead) {
+  const std::string local = "/body/DocFragment[3]/body/p[2]";
+  EXPECT_FALSE(koautosync::probeFoundRemoteAhead(local, 0.3f, false, "", 0.0f));  // no record
+  EXPECT_TRUE(koautosync::probeFoundRemoteAhead(local, 0.3f, true, "/body/DocFragment[4]/body/p[1]", 0.2f));
+  EXPECT_FALSE(koautosync::probeFoundRemoteAhead(local, 0.3f, true, "/body/DocFragment[2]/body/p[9]", 0.4f));
+  EXPECT_TRUE(koautosync::probeFoundRemoteAhead(local, 0.30f, true, "/body/DocFragment[3]/body/p[9]", 0.32f));
+}
